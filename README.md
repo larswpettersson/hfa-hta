@@ -32,6 +32,7 @@ Press **AI…** in the toolbar (or **A**) to open the analysis panel on the righ
 - **Quick actions** for common questions; **Send earlier turns** for follow-ups; answers fold, and **Export .md** saves the conversation.
 - **Proposals:** when the model returns a JSON block with a patch (or a complete analysis), the answer shows **Apply**. **Revert** on the card restores what was there before.
 - **Keys** stay in this browser's `localStorage` (only when *Remember API keys* is ticked) and are sent only to the provider you pick. The provider settings are shared by the HFA tools on the same site, so a key saved in the STPA workbench is used here too. Use a restricted key.
+- **URL and key in the link:** open the tool as `HTA.html?url=https://<litellm-host>/v1&nyckel=<key>` (`+nyckel=` and `#…` work too) to set up the local OpenAI-compatible endpoint (LiteLLM). The values are saved as if typed in **Settings…** and removed from the address bar at once; a new URL must be approved in a dialog, since the key and the analysis are sent there. With `#` instead of `?` the values are never sent to the web server. The link holds the key: treat it like a password.
 
 The panel is [`scripts/ai-assist.js`](scripts/ai-assist.js) (the same file in hfa-hta and hfa-bowtie) and the HTA adapter is [`scripts/hta-ai.js`](scripts/hta-ai.js): system prompt, quick actions, the data sent to the model and how a patch is applied. The offline file includes both; it needs network access only for the AI calls.
 
