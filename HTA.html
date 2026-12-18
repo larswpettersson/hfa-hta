@@ -512,6 +512,7 @@
       height: 14px;
     }
 
+    .column-picker .picker-hint { margin: 8px 0 0; font-size: 12px; line-height: 1.4; color: var(--color-foreground-muted); max-width: 260px; }
     .column-picker .picker-actions {
       margin-top: 10px;
       display: flex;
@@ -686,6 +687,7 @@
             <button type="button" class="action-btn" data-action="addColumn" title="Add a column">+ Column…</button>
             <button type="button" class="action-btn" data-action="resetColumns" title="Restore the HEI columns (name, description, order); other columns stay">Reset</button>
           </div>
+          <p class="picker-hint" id="columnPickerHint">The AI panel can also change the columns (rename, describe, reorder, add, remove): ask it, or use <em>Suggest columns</em>.</p>
         </div>
 
         <div class="tta-table-wrap">
@@ -736,6 +738,7 @@
         <dt>Click a header</dt><dd>Edit the column's name and description (or Enter on a focused header)</dd>
         <dt>✕ at the end of a row</dt><dd>Delete the TTA row (a task's last row is cleared instead); Ctrl/⌘+Z undoes it</dd>
         <dt>Columns… → + Column…</dt><dd>Add a column. Any column except Task Step can be deleted; Reset restores the HEI columns</dd>
+        <dt>AI panel</dt><dd>The AI can change the columns too: rename them, describe them, change their type or options, reorder, hide or show, add or remove them. Ask it, or use <strong>Suggest columns</strong>. Nothing changes until you press <strong>Apply to editor</strong>; Ctrl/⌘+Z undoes it</dd>
       </dl>
 
       <h3>Navigate and restructure</h3>

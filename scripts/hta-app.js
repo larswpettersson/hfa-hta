@@ -1451,13 +1451,17 @@
   function replaceState(raw) {
     const { errors } = validateImportState({ root: raw?.root });
     if (errors.length) throw new Error(formatImportValidationMessage(errors, []));
+    const columnsChange = Array.isArray(raw?.meta?.columns) && raw.meta.columns.length > 0;
     commit((s) => {
       s.root = cloneNode(raw.root);
+      // Columns change only when they are given (an AI patch that changes them); otherwise the analysis keeps its own.
+      if (columnsChange) s.meta.columns = normalizeColumns(raw.meta.columns);
       // The analysis' columns decide the shape of each row; fields of other columns are kept.
       s.ttaRecords = normalizeTtaRecords(raw.ttaRecords, s.meta.columns);
       reassignIdsAndRemapTta(s);
       if (ui.selectedTaskId && !findTask(s.root, ui.selectedTaskId)) ui.selectedTaskId = null;
     });
+    if (columnsChange) persistColumns();
     applySelectionUI();
   }
 
