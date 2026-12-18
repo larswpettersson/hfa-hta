@@ -3600,19 +3600,47 @@
       .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
       .replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, "$1<em>$2</em>");
   }
+  /* JSON from a model, read leniently. Small local models (e.g. Gemma) often write JSON with comments, a trailing comma,
+     typographic quotes or a word before the object. JSON.parse is tried first; only if it fails is the text repaired:
+     outside strings, comments and trailing commas are removed, and “ ” become ". Then the outermost {…} is tried. */
+  function parseLooseJson(text) {
+    try { return JSON.parse(text); } catch { /* repair below */ }
+    const t = String(text).replace(/^\uFEFF/, "").replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"');
+    let out = "", inStr = false;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (inStr) {
+        out += ch;
+        if (ch === "\\") out += t[++i] ?? "";
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; out += ch; continue; }
+      if (ch === "/" && t[i + 1] === "/") { while (i < t.length && t[i] !== "\n") i++; out += "\n"; continue; }
+      if (ch === "/" && t[i + 1] === "*") { i += 2; while (i < t.length && !(t[i] === "*" && t[i + 1] === "/")) i++; i++; continue; }
+      if (ch === "}" || ch === "]") out = out.replace(/,\s*$/, "");
+      out += ch;
+    }
+    try { return JSON.parse(out); } catch { /* try the outermost object */ }
+    const a = out.indexOf("{"), b = out.lastIndexOf("}");
+    if (a < 0 || b <= a) throw new SyntaxError("No JSON object found.");
+    return JSON.parse(out.slice(a, b + 1));
+  }
+
   function renderMarkdown(md) {
     const out = []; const lines = md.replace(/\r\n/g, "\n").split("\n");
     let i = 0, list = null;
     const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
     while (i < lines.length) {
       const line = lines[i];
-      const fence = /^```(\w*)\s*$/.exec(line);
+      // A fence may be indented and its language in any case (small models write "  ```JSON").
+      const fence = /^\s*```\s*([\w-]*)\s*$/.exec(line);
       if (fence) {
         closeList();
         const buf = []; i++;
-        while (i < lines.length && !/^```\s*$/.test(lines[i])) buf.push(lines[i++]);
+        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) buf.push(lines[i++]);
         i++;
-        out.push(`<pre data-lang="${esc(fence[1])}"><code>${esc(buf.join("\n"))}</code></pre>`);
+        out.push(`<pre data-lang="${esc(fence[1].toLowerCase())}"><code>${esc(buf.join("\n"))}</code></pre>`);
         continue;
       }
       if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
@@ -4264,8 +4292,11 @@
 
     /** A ```json block the host can apply becomes a card: actions on top, the JSON folded below. */
     function attachJsonActions(body) {
-      body.querySelectorAll('pre[data-lang="json"]').forEach((pre) => {
-        let obj; try { obj = JSON.parse(pre.textContent); } catch { return; }
+      // A block marked json (jsonc, json5), or an unmarked block that holds an object.
+      body.querySelectorAll("pre[data-lang]").forEach((pre) => {
+        const lang = pre.dataset.lang;
+        if (!/^json\w*$/.test(lang) && !(lang === "" && pre.textContent.trim().startsWith("{"))) return;
+        let obj; try { obj = parseLooseJson(pre.textContent); } catch { return; }
         if (!obj || typeof obj !== "object") return;
         let info; try { info = cfg.inspect(obj); } catch { info = null; }
         if (!info) return;
@@ -4382,7 +4413,7 @@
     return { open: () => setOpen(true), close: () => setOpen(false), send, clear: clearConversation, get settings() { return settings; } };
   }
 
-  window.HFAAssist = { mount, renderMarkdown, CLAUDE_MODELS };
+  window.HFAAssist = { mount, renderMarkdown, parseLooseJson, CLAUDE_MODELS };
 })();
 
 </script>
@@ -4417,39 +4448,61 @@ Rules:
 - Be concise and specific; state uncertainty instead of guessing, and leave a cell empty rather than inventing content.
 - Answer in the language of the user's question; keep the analysis text in the language the analysis is written in.`;
 
-  /** Column part of the prompt: built from the analysis for every question, after the (editable) system prompt. */
+  /** An example value for a column that is valid JSON and valid for the column, for the prompt's examples. */
+  const exampleValue = (c) => (c.type === "list" ? ["short text"] : c.type === "select" ? (c.options || [""])[0] : "short text");
+
+  /* Column part of the prompt: built from the analysis for every question, after the (editable) system prompt.
+     Written for small local models too (e.g. Gemma): every example is complete, valid JSON built from this analysis'
+     own columns and ids, so that it can be copied as it is; there are no "…" placeholders in the JSON, and the JSON
+     rules are spelled out. hta-ai is tested on that (hfa-ds tests/hta/ai-small-models.spec.mjs). */
   function columnPrompt() {
-    const cols = fieldColumns();
+    const s = editor.getState();
+    const cols = fieldColumns(s);
     const lines = cols.map((c) => {
       const kind = c.type === "list" ? "list of strings" : c.type === "select" ? `one of ${JSON.stringify(c.options || [])}` : "text";
       return `- "${c.id}" (${c.label}; ${kind})${c.description ? `: ${c.description}` : ""}`;
     });
-    const example = cols.slice(0, 2).map((c) => `"${c.id}": ${c.type === "list" ? '["…"]' : c.type === "select" ? JSON.stringify((c.options || ["…"])[0]) : '"…"'}`).join(", ");
+    // Real ids from the analysis, so that the examples point at a row and a task that exist.
+    const row = (s.ttaRecords || [])[0];
+    const rowId = row?.id || "r1";
+    const leaf = (n) => ((n.children || []).length ? leaf(n.children[0]) : n);
+    const taskId = row?.taskId || (s.root ? leaf(s.root).id : "1.1");
+    const parentId = s.root?.id || "1";
+    const fields = Object.fromEntries(cols.map((c) => [c.id, exampleValue(c)]));
+    const json = (o) => "```json\n" + JSON.stringify(o, null, 2) + "\n```";
+    const firstCol = cols[0];
+
     return `
 
-TTA columns of this analysis (the field name on each row, its label, its type, and what it means):
+TTA columns of this analysis. On a TTA row the key is the field name in quotes, never the label:
 ${lines.join("\n") || "- (no columns besides the task)"}
-Only these fields may appear on a TTA row, besides "id" and "taskId".
+A TTA row has only "id", "taskId" and these fields.
 
-Data model:
-{ "columns": [ … as above … ],
-  "root": { "id": "1", "title": "…", "children": [ { "id": "1.1", "title": "…", "children": [] } ] },
-  "ttaRecords": [ { "id": "r1", "taskId": "1.1"${example ? ", " + example : ""} } ] }
-Task ids are hierarchical and follow the position in the tree (the editor renumbers them). Every task has at least one TTA row. Empty values mean "not analysed yet" and are left out of the context.
+The context (below) is the current analysis: "root" is the task tree and "ttaRecords" are the TTA rows. Task ids are hierarchical (1, 1.2, 1.2.3) and follow the position in the tree; the editor renumbers them. Every task has at least one TTA row. Empty values are left out of the context.
 
-Changing the analysis: unless the user explicitly asks for the complete analysis, do NOT repeat unchanged parts. Return one \`\`\`json block that is a patch:
-{"patch": true,
- "tasks": [{"id": "1.2", "title": "New title"},
-           {"id": "n1", "parent": "1.2", "position": 0, "title": "New sub-task", "children": [{"title": "…"}]}],
- "ttaRecords": [{"id": "r3"${example ? ", " + example : ""}},
-                {"taskId": "1.2.1"${example ? ", " + example : ""}}],
- "remove": ["1.4", "r7"]}
-- "remove" lists task ids (the task, its sub-tasks and their TTA rows go) and TTA record ids. It is applied first.
-- A task whose id exists is updated (title; "parent"/"position" move it). A new task needs a new id (e.g. "n1"), a "parent" (an existing task id or a new id given earlier in the list) and optionally a 0-based "position" among the parent's children (default: last) and nested "children".
-- A TTA row whose id exists is merged (only the fields you give change). A row without a known id is added to its "taskId" (which may be a new task id); it fills the task's empty row first.
-- The columns themselves cannot be changed by a patch; suggest new columns in text instead.
-- Ids are renumbered from the tree after the patch, so use the ids as they are now.
-For a complete analysis give {"root": …, "ttaRecords": […]} instead, with the same columns.`;
+HOW TO PROPOSE A CHANGE
+Write your answer in text, then give exactly ONE \`\`\`json block with the change. The block must be valid JSON:
+1. Double quotes around every key and every text value. No comments, no trailing commas, no "..." or "…" placeholders.
+2. The keys of a TTA row are the field names above${firstCol ? ` (for example "${firstCol.id}")` : ""}, not the labels.
+3. A list field is an array of strings, for example ["first", "second"]. A select field is exactly one of its options, spelled as listed.
+4. Give only the fields you change. Never return "columns"; the columns cannot be changed this way (suggest new columns in text).
+5. Use the ids as they are in the context: row ids such as "${rowId}", task ids such as "${taskId}".
+
+Example 1, fill in or change cells of an existing TTA row (the row's "id" from the context):
+${json({ patch: true, ttaRecords: [{ id: rowId, ...fields }] })}
+
+Example 2, add a TTA row to a task (no "id"; the task's "taskId"):
+${json({ patch: true, ttaRecords: [{ taskId, ...fields }] })}
+
+Example 3, change the hierarchy: rename a task, add a new task (a new id such as "n1" and a "parent"), remove a task:
+${json({ patch: true, tasks: [{ id: taskId, title: "New title" }, { id: "n1", parent: parentId, title: "New sub-task" }], remove: [] })}
+
+What a patch does:
+- "remove" lists task ids (the task, its sub-tasks and their TTA rows go) and TTA row ids. It is applied first.
+- A task whose id exists is updated: "title", and "parent"/"position" move it. A new task needs a new id, a "parent" (an existing task id, or a new id given earlier in the list), and may have a 0-based "position" among the parent's children (default: last) and nested "children" ([{"title": "Sub-task"}]).
+- A TTA row whose id exists is merged: only the fields you give change. A row without an id is added to its "taskId" (which may be a new task id); it fills the task's empty row first.
+- Several changes go in one block: several rows in "ttaRecords", several tasks in "tasks".
+Only when the user asks for a complete new analysis, give {"root": {"id": "1", "title": "Goal", "children": []}, "ttaRecords": []} with the same fields instead of a patch.`;
   }
 
   const QUICK_ACTIONS = [
@@ -4526,27 +4579,40 @@ For a complete analysis give {"root": …, "ttaRecords": […]} instead, with th
     return null;
   }
 
+  /* Small models often write a column's label instead of its field name ("Related Hazards" for "hazards"), or a select
+     value in other letter case ("low" for "Low"). Both are read as what they clearly mean; anything else that is not
+     a column or an option is still refused. */
+  const fold = (x) => String(x ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  function columnFor(key, cols) {
+    return cols.find((c) => c.id === key) || cols.find((c) => fold(c.id) === fold(key) || fold(c.label) === fold(key)) || null;
+  }
+
   /** A row's values from a proposal, checked against the columns: unknown fields and select values outside the
       options are refused; list values become arrays and text values strings. */
   function recordFields(r, cols, where) {
-    const byId = new Map(cols.map((c) => [c.id, c]));
-    const unknown = Object.keys(r).filter((k) => !["id", "taskId"].includes(k) && !byId.has(k));
+    const known = new Map();
+    const unknown = [];
+    Object.keys(r).forEach((k) => {
+      if (["id", "taskId"].includes(k)) return;
+      const c = columnFor(k, cols);
+      if (c) known.set(k, c); else unknown.push(k);
+    });
     if (unknown.length) {
-      throw new Error(`${where} has field${unknown.length === 1 ? "" : "s"} ${unknown.map((k) => `"${k}"`).join(", ")} that ${unknown.length === 1 ? "is not a column" : "are not columns"} of this analysis.`);
+      throw new Error(`${where} has field${unknown.length === 1 ? "" : "s"} ${unknown.map((k) => `"${k}"`).join(", ")} that ${unknown.length === 1 ? "is not a column" : "are not columns"} of this analysis. The fields are ${cols.map((c) => `"${c.id}"`).join(", ")}.`);
     }
     const out = {};
-    Object.keys(r).forEach((k) => {
-      const c = byId.get(k);
-      if (!c) return;
+    known.forEach((c, k) => {
       const v = r[k];
       if (c.type === "list") {
-        out[k] = Array.isArray(v) ? v.map(String).filter(Boolean) : String(v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+        out[c.id] = Array.isArray(v) ? v.map(String).map((x) => x.trim()).filter(Boolean) : String(v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
       } else {
-        const text = Array.isArray(v) ? v.join(", ") : String(v ?? "");
-        if (c.type === "select" && text && !(c.options || []).includes(text)) {
-          throw new Error(`${where}: "${text}" is not one of the options of "${c.label}" (${(c.options || []).join(", ")}).`);
+        let text = (Array.isArray(v) ? v.join(", ") : String(v ?? "")).trim();
+        if (c.type === "select" && text) {
+          const option = (c.options || []).find((o) => o === text) || (c.options || []).find((o) => fold(o) === fold(text));
+          if (!option) throw new Error(`${where}: "${text}" is not one of the options of "${c.label}" (${(c.options || []).join(", ")}).`);
+          text = option;
         }
-        out[k] = text;
+        out[c.id] = text;
       }
     });
     return out;
@@ -4617,7 +4683,16 @@ For a complete analysis give {"root": …, "ttaRecords": […]} instead, with th
       if (!r || typeof r !== "object") return;
       const where = `TTA row ${r.id || `for task ${r.taskId ?? "?"}`}`;
       const fields = recordFields(r, cols, where);
-      const hit = r.id != null ? s.ttaRecords.find((x) => x.id === String(r.id)) : null;
+      let hit = r.id != null ? s.ttaRecords.find((x) => x.id === String(r.id)) : null;
+      // An id that does not exist, given with a task that has exactly one row, means that row (a mistyped or
+      // invented row id is a common mistake of small models).
+      if (!hit && r.id != null && r.taskId != null) {
+        const onTask = s.ttaRecords.filter((x) => x.taskId === String(r.taskId));
+        if (onTask.length === 1) hit = onTask[0];
+      }
+      if (!hit && r.id != null && r.taskId == null) {
+        throw new Error(`${where} does not exist. Use a row id from the context, or give "taskId" to add a row to a task.`);
+      }
       if (hit) {
         Object.assign(hit, fields);
         if (r.taskId != null && findTask(s.root, String(r.taskId))) hit.taskId = String(r.taskId);
