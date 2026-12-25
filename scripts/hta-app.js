@@ -1446,16 +1446,20 @@
 
   /**
    * Replace the tree and TTA records (used by the AI panel). Ids are renumbered from the tree
-   * position and ttaRecords.taskId follows; theme and columns stay. Recorded in undo history.
+   * position and ttaRecords.taskId follows; theme stays, and so do the columns unless others are given. Recorded in undo
+   * history.
    */
   function replaceState(raw) {
     const { errors } = validateImportState({ root: raw?.root });
     if (errors.length) throw new Error(formatImportValidationMessage(errors, []));
-    const columnsChange = Array.isArray(raw?.meta?.columns) && raw.meta.columns.length > 0;
+    const given = Array.isArray(raw?.meta?.columns) && raw.meta.columns.length > 0 ? normalizeColumns(raw.meta.columns) : null;
+    // A patch carries the whole analysis, so the columns are given even when it leaves them as they were. Only a real
+    // change is saved for later analyses without columns of their own.
+    const columnsChange = !!given && JSON.stringify(given) !== JSON.stringify(normalizeColumns(state.meta.columns));
     commit((s) => {
       s.root = cloneNode(raw.root);
-      // Columns change only when they are given (an AI patch that changes them); otherwise the analysis keeps its own.
-      if (columnsChange) s.meta.columns = normalizeColumns(raw.meta.columns);
+      // Without given columns the analysis keeps its own.
+      if (given) s.meta.columns = given;
       // The analysis' columns decide the shape of each row; fields of other columns are kept.
       s.ttaRecords = normalizeTtaRecords(raw.ttaRecords, s.meta.columns);
       reassignIdsAndRemapTta(s);
